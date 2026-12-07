@@ -1,3 +1,5 @@
+// ignore_for_file: unused_import
+
 library enclavia_dart;
 
 import "dart:async";
@@ -7,6 +9,8 @@ import "dart:io" show Platform, File, Directory;
 import "dart:isolate";
 import "dart:typed_data";
 import "package:ffi/ffi.dart";
+import "uniffi_runtime.dart";
+export "uniffi_runtime.dart";
 
 class ConnectOptions {
   final bool? debugMode;
@@ -609,12 +613,13 @@ abstract class ClientInterface {
   });
 }
 
-final _ClientFinalizer = Finalizer<Pointer<Void>>((ptr) {
+final _ClientFinalizer = Finalizer<int>((ptr) {
   rustCall((status) => uniffi_enclavia_ffi_fn_free_client(ptr, status));
 });
 
 class Client implements ClientInterface {
-  late final Pointer<Void> _ptr;
+  late final int _ptr;
+  bool _uniffiDisposed = false;
   Client._(this._ptr) {
     _ClientFinalizer.attach(this, _ptr, detach: this);
   }
@@ -624,51 +629,55 @@ class Client implements ClientInterface {
     required ConnectOptions? options,
   }) {
     return uniffiRustCallAsync(
-      () => uniffi_enclavia_ffi_fn_constructor_client_connect(
-        FfiConverterString.lower(url),
-        FfiConverterPcrs.lower(pcrs),
-        FfiConverterOptionalConnectOptions.lower(options),
-      ),
+      () => uniffiWithArguments((uniffiArguments) {
+        final uniffiArg0 = FfiConverterString.lower(url);
+        final uniffiArg1 = FfiConverterPcrs.lower(pcrs);
+        final uniffiArg2 = FfiConverterOptionalConnectOptions.lower(options);
+        return uniffiArguments.call(
+          () => uniffi_enclavia_ffi_fn_constructor_client_connect(
+            uniffiArg0,
+            uniffiArg1,
+            uniffiArg2,
+          ),
+        );
+      }),
       ffi_enclavia_ffi_rust_future_poll_u64,
       ffi_enclavia_ffi_rust_future_complete_u64,
       ffi_enclavia_ffi_rust_future_free_u64,
-      (int handle) => Client._(Pointer<Void>.fromAddress(handle)),
+      (int handle) => Client._(handle),
       enclaviaExceptionErrorHandler,
     );
   }
 
-  factory Client.lift(Pointer<Void> ptr) {
+  factory Client.lift(int ptr) {
     return Client._(ptr);
   }
-  static Pointer<Void> lower(Client value) {
-    return value.uniffiClonePointer();
-  }
-
-  Pointer<Void> uniffiClonePointer() {
-    return rustCall(
+  int uniffiClonePointer() {
+    if (_uniffiDisposed) {
+      throw StateError("Cannot use a disposed Client");
+    }
+    final pointer = rustCall(
       (status) => uniffi_enclavia_ffi_fn_clone_client(_ptr, status),
     );
-  }
-
-  static int allocationSize(Client value) {
-    return 8;
-  }
-
-  static LiftRetVal<Client> read(Uint8List buf) {
-    final handle = buf.buffer.asByteData(buf.offsetInBytes).getInt64(0);
-    final pointer = Pointer<Void>.fromAddress(handle);
-    return LiftRetVal(Client.lift(pointer), 8);
-  }
-
-  static int write(Client value, Uint8List buf) {
-    final handle = lower(value);
-    buf.buffer.asByteData(buf.offsetInBytes).setInt64(0, handle.address);
-    return 8;
+    UniffiArgumentScope.current?.own(
+      (status) => uniffi_enclavia_ffi_fn_free_client(pointer, status),
+    );
+    return pointer;
   }
 
   void dispose() {
+    if (_uniffiDisposed) {
+      return;
+    }
+    final status = calloc<RustCallStatus>();
+    _uniffiDisposed = true;
     _ClientFinalizer.detach(this);
-    rustCall((status) => uniffi_enclavia_ffi_fn_free_client(_ptr, status));
+    try {
+      uniffi_enclavia_ffi_fn_free_client(_ptr, status);
+      checkCallStatus(NullRustCallStatusErrorHandler(), status);
+    } finally {
+      calloc.free(status);
+    }
   }
 
   Future<FetchResponse> fetch({
@@ -677,12 +686,20 @@ class Client implements ClientInterface {
     required FetchOptions? options,
   }) {
     return uniffiRustCallAsync(
-      () => uniffi_enclavia_ffi_fn_method_client_fetch(
-        uniffiClonePointer(),
-        FfiConverterString.lower(method),
-        FfiConverterString.lower(path),
-        FfiConverterOptionalFetchOptions.lower(options),
-      ),
+      () => uniffiWithArguments((uniffiArguments) {
+        final uniffiArg0 = uniffiClonePointer();
+        final uniffiArg1 = FfiConverterString.lower(method);
+        final uniffiArg2 = FfiConverterString.lower(path);
+        final uniffiArg3 = FfiConverterOptionalFetchOptions.lower(options);
+        return uniffiArguments.call(
+          () => uniffi_enclavia_ffi_fn_method_client_fetch(
+            uniffiArg0,
+            uniffiArg1,
+            uniffiArg2,
+            uniffiArg3,
+          ),
+        );
+      }),
       ffi_enclavia_ffi_rust_future_poll_rust_buffer,
       ffi_enclavia_ffi_rust_future_complete_rust_buffer,
       ffi_enclavia_ffi_rust_future_free_rust_buffer,
@@ -692,220 +709,29 @@ class Client implements ClientInterface {
   }
 }
 
-class UniffiInternalError implements Exception {
-  static const int bufferOverflow = 0;
-  static const int incompleteData = 1;
-  static const int unexpectedOptionalTag = 2;
-  static const int unexpectedEnumCase = 3;
-  static const int unexpectedNullPointer = 4;
-  static const int unexpectedRustCallStatusCode = 5;
-  static const int unexpectedRustCallError = 6;
-  static const int unexpectedStaleHandle = 7;
-  static const int rustPanic = 8;
-  final int errorCode;
-  final String? panicMessage;
-  const UniffiInternalError(this.errorCode, this.panicMessage);
-  static UniffiInternalError panicked(String message) {
-    return UniffiInternalError(rustPanic, message);
+class FfiConverterClient {
+  static Client lift(int ptr) {
+    return Client.lift(ptr);
   }
 
-  @override
-  String toString() {
-    switch (errorCode) {
-      case bufferOverflow:
-        return "UniFfi::BufferOverflow";
-      case incompleteData:
-        return "UniFfi::IncompleteData";
-      case unexpectedOptionalTag:
-        return "UniFfi::UnexpectedOptionalTag";
-      case unexpectedEnumCase:
-        return "UniFfi::UnexpectedEnumCase";
-      case unexpectedNullPointer:
-        return "UniFfi::UnexpectedNullPointer";
-      case unexpectedRustCallStatusCode:
-        return "UniFfi::UnexpectedRustCallStatusCode";
-      case unexpectedRustCallError:
-        return "UniFfi::UnexpectedRustCallError";
-      case unexpectedStaleHandle:
-        return "UniFfi::UnexpectedStaleHandle";
-      case rustPanic:
-        return "UniFfi::rustPanic: $panicMessage";
-      default:
-        return "UniFfi::UnknownError: $errorCode";
-    }
-  }
-}
-
-const int CALL_SUCCESS = 0;
-const int CALL_ERROR = 1;
-const int CALL_UNEXPECTED_ERROR = 2;
-
-final class RustCallStatus extends Struct {
-  @Int8()
-  external int code;
-  external RustBuffer errorBuf;
-}
-
-void checkCallStatus(
-  UniffiRustCallStatusErrorHandler errorHandler,
-  Pointer<RustCallStatus> status,
-) {
-  if (status.ref.code == CALL_SUCCESS) {
-    return;
-  } else if (status.ref.code == CALL_ERROR) {
-    throw errorHandler.lift(status.ref.errorBuf);
-  } else if (status.ref.code == CALL_UNEXPECTED_ERROR) {
-    if (status.ref.errorBuf.len > 0) {
-      throw UniffiInternalError.panicked(
-        FfiConverterString.lift(status.ref.errorBuf),
-      );
-    } else {
-      throw UniffiInternalError.panicked("Rust panic");
-    }
-  } else {
-    throw UniffiInternalError.panicked(
-      "Unexpected RustCallStatus code: \${status.ref.code}",
-    );
-  }
-}
-
-T rustCall<T>(
-  T Function(Pointer<RustCallStatus>) callback, [
-  UniffiRustCallStatusErrorHandler? errorHandler,
-]) {
-  final status = calloc<RustCallStatus>();
-  try {
-    final result = callback(status);
-    checkCallStatus(errorHandler ?? NullRustCallStatusErrorHandler(), status);
-    return result;
-  } finally {
-    calloc.free(status);
-  }
-}
-
-T rustCallWithLifter<T, F>(
-  F Function(Pointer<RustCallStatus>) ffiCall,
-  T Function(F) lifter, [
-  UniffiRustCallStatusErrorHandler? errorHandler,
-]) {
-  final status = calloc<RustCallStatus>();
-  try {
-    final rawResult = ffiCall(status);
-    checkCallStatus(errorHandler ?? NullRustCallStatusErrorHandler(), status);
-    return lifter(rawResult);
-  } finally {
-    calloc.free(status);
-  }
-}
-
-class NullRustCallStatusErrorHandler extends UniffiRustCallStatusErrorHandler {
-  @override
-  Exception lift(RustBuffer errorBuf) {
-    errorBuf.free();
-    return UniffiInternalError.panicked("Unexpected CALL_ERROR");
-  }
-}
-
-abstract class UniffiRustCallStatusErrorHandler {
-  Exception lift(RustBuffer errorBuf);
-}
-
-final class RustBuffer extends Struct {
-  @Uint64()
-  external int capacity;
-  @Uint64()
-  external int len;
-  external Pointer<Uint8> data;
-  static RustBuffer alloc(int size) {
-    return rustCall(
-      (status) => ffi_enclavia_ffi_rustbuffer_alloc(size, status),
-    );
+  static int lower(Client value) {
+    return value.uniffiClonePointer();
   }
 
-  static RustBuffer fromBytes(ForeignBytes bytes) {
-    return rustCall(
-      (status) => ffi_enclavia_ffi_rustbuffer_from_bytes(bytes, status),
-    );
+  static int allocationSize(Client value) {
+    return 8;
   }
 
-  void free() {
-    rustCall((status) => ffi_enclavia_ffi_rustbuffer_free(this, status));
+  static LiftRetVal<Client> read(Uint8List buf) {
+    final handle = buf.buffer.asByteData(buf.offsetInBytes).getInt64(0);
+    return LiftRetVal(Client.lift(handle), 8);
   }
 
-  RustBuffer reserve(int additionalCapacity) {
-    return rustCall(
-      (status) =>
-          ffi_enclavia_ffi_rustbuffer_reserve(this, additionalCapacity, status),
-    );
+  static int write(Client value, Uint8List buf) {
+    final handle = lower(value);
+    buf.buffer.asByteData(buf.offsetInBytes).setInt64(0, handle);
+    return 8;
   }
-
-  Uint8List asUint8List() {
-    final dataList = data.asTypedList(len);
-    final byteData = ByteData.sublistView(dataList);
-    return Uint8List.view(byteData.buffer);
-  }
-
-  @override
-  String toString() {
-    return "RustBuffer{capacity: \$capacity, len: \$len, data: \$data}";
-  }
-}
-
-RustBuffer toRustBuffer(Uint8List data) {
-  final length = data.length;
-  final Pointer<Uint8> frameData = calloc<Uint8>(length);
-  final pointerList = frameData.asTypedList(length);
-  pointerList.setAll(0, data);
-  final bytes = calloc<ForeignBytes>();
-  bytes.ref.len = length;
-  bytes.ref.data = frameData;
-  return RustBuffer.fromBytes(bytes.ref);
-}
-
-final class ForeignBytes extends Struct {
-  @Int32()
-  external int len;
-  external Pointer<Uint8> data;
-  void free() {
-    calloc.free(data);
-  }
-}
-
-class LiftRetVal<T> {
-  final T value;
-  final int bytesRead;
-  const LiftRetVal(this.value, this.bytesRead);
-  LiftRetVal<T> copyWithOffset(int offset) {
-    return LiftRetVal(value, bytesRead + offset);
-  }
-}
-
-abstract class FfiConverter<D, F> {
-  const FfiConverter();
-  D lift(F value);
-  F lower(D value);
-  D read(ByteData buffer, int offset);
-  void write(D value, ByteData buffer, int offset);
-  int size(D value);
-}
-
-mixin FfiConverterPrimitive<T> on FfiConverter<T, T> {
-  @override
-  T lift(T value) => value;
-  @override
-  T lower(T value) => value;
-}
-Uint8List createUint8ListFromInt(int value) {
-  int length = value.bitLength ~/ 8 + 1;
-  if (length != 4 && length != 8) {
-    length = (value < 0x100000000) ? 4 : 8;
-  }
-  Uint8List uint8List = Uint8List(length);
-  for (int i = length - 1; i >= 0; i--) {
-    uint8List[i] = value & 0xFF;
-    value >>= 8;
-  }
-  return uint8List;
 }
 
 class FfiConverterBool {
@@ -962,13 +788,9 @@ class FfiConverterOptionalBool {
       return toRustBuffer(Uint8List.fromList([0]));
     }
     final length = FfiConverterOptionalBool.allocationSize(value);
-    final Pointer<Uint8> frameData = calloc<Uint8>(length);
-    final buf = frameData.asTypedList(length);
+    final buf = Uint8List(length);
     FfiConverterOptionalBool.write(value, buf);
-    final bytes = calloc<ForeignBytes>();
-    bytes.ref.len = length;
-    bytes.ref.data = frameData;
-    return RustBuffer.fromBytes(bytes.ref);
+    return toRustBuffer(buf);
   }
 
   static int write(bool? value, Uint8List buf) {
@@ -1012,13 +834,9 @@ class FfiConverterOptionalConnectOptions {
       return toRustBuffer(Uint8List.fromList([0]));
     }
     final length = FfiConverterOptionalConnectOptions.allocationSize(value);
-    final Pointer<Uint8> frameData = calloc<Uint8>(length);
-    final buf = frameData.asTypedList(length);
+    final buf = Uint8List(length);
     FfiConverterOptionalConnectOptions.write(value, buf);
-    final bytes = calloc<ForeignBytes>();
-    bytes.ref.len = length;
-    bytes.ref.data = frameData;
-    return RustBuffer.fromBytes(bytes.ref);
+    return toRustBuffer(buf);
   }
 
   static int write(ConnectOptions? value, Uint8List buf) {
@@ -1062,13 +880,9 @@ class FfiConverterOptionalFetchOptions {
       return toRustBuffer(Uint8List.fromList([0]));
     }
     final length = FfiConverterOptionalFetchOptions.allocationSize(value);
-    final Pointer<Uint8> frameData = calloc<Uint8>(length);
-    final buf = frameData.asTypedList(length);
+    final buf = Uint8List(length);
     FfiConverterOptionalFetchOptions.write(value, buf);
-    final bytes = calloc<ForeignBytes>();
-    bytes.ref.len = length;
-    bytes.ref.data = frameData;
-    return RustBuffer.fromBytes(bytes.ref);
+    return toRustBuffer(buf);
   }
 
   static int write(FetchOptions? value, Uint8List buf) {
@@ -1112,13 +926,9 @@ class FfiConverterOptionalSequenceHeader {
       return toRustBuffer(Uint8List.fromList([0]));
     }
     final length = FfiConverterOptionalSequenceHeader.allocationSize(value);
-    final Pointer<Uint8> frameData = calloc<Uint8>(length);
-    final buf = frameData.asTypedList(length);
+    final buf = Uint8List(length);
     FfiConverterOptionalSequenceHeader.write(value, buf);
-    final bytes = calloc<ForeignBytes>();
-    bytes.ref.len = length;
-    bytes.ref.data = frameData;
-    return RustBuffer.fromBytes(bytes.ref);
+    return toRustBuffer(buf);
   }
 
   static int write(List<Header>? value, Uint8List buf) {
@@ -1162,13 +972,9 @@ class FfiConverterOptionalTrustUpgrades {
       return toRustBuffer(Uint8List.fromList([0]));
     }
     final length = FfiConverterOptionalTrustUpgrades.allocationSize(value);
-    final Pointer<Uint8> frameData = calloc<Uint8>(length);
-    final buf = frameData.asTypedList(length);
+    final buf = Uint8List(length);
     FfiConverterOptionalTrustUpgrades.write(value, buf);
-    final bytes = calloc<ForeignBytes>();
-    bytes.ref.len = length;
-    bytes.ref.data = frameData;
-    return RustBuffer.fromBytes(bytes.ref);
+    return toRustBuffer(buf);
   }
 
   static int write(TrustUpgrades? value, Uint8List buf) {
@@ -1212,13 +1018,9 @@ class FfiConverterOptionalUint8List {
       return toRustBuffer(Uint8List.fromList([0]));
     }
     final length = FfiConverterOptionalUint8List.allocationSize(value);
-    final Pointer<Uint8> frameData = calloc<Uint8>(length);
-    final buf = frameData.asTypedList(length);
+    final buf = Uint8List(length);
     FfiConverterOptionalUint8List.write(value, buf);
-    final bytes = calloc<ForeignBytes>();
-    bytes.ref.len = length;
-    bytes.ref.data = frameData;
-    return RustBuffer.fromBytes(bytes.ref);
+    return toRustBuffer(buf);
   }
 
   static int write(Uint8List? value, Uint8List buf) {
@@ -1278,32 +1080,6 @@ class FfiConverterSequenceHeader {
   }
 }
 
-class FfiConverterString {
-  static String lift(RustBuffer buf) {
-    return utf8.decoder.convert(buf.asUint8List());
-  }
-
-  static RustBuffer lower(String value) {
-    return toRustBuffer(Utf8Encoder().convert(value));
-  }
-
-  static LiftRetVal<String> read(Uint8List buf) {
-    final end = buf.buffer.asByteData(buf.offsetInBytes).getInt32(0) + 4;
-    return LiftRetVal(utf8.decoder.convert(buf, 4, end), end);
-  }
-
-  static int allocationSize([String value = ""]) {
-    return utf8.encoder.convert(value).length + 4;
-  }
-
-  static int write(String value, Uint8List buf) {
-    final list = utf8.encoder.convert(value);
-    buf.buffer.asByteData(buf.offsetInBytes).setInt32(0, list.length);
-    buf.setAll(4, list);
-    return list.length + 4;
-  }
-}
-
 class FfiConverterUInt16 {
   static int lift(int value) => value;
   static LiftRetVal<int> read(Uint8List buf) {
@@ -1334,7 +1110,9 @@ class FfiConverterUint8List {
 
   static LiftRetVal<Uint8List> read(Uint8List buf) {
     final length = buf.buffer.asByteData(buf.offsetInBytes).getInt32(0);
-    final bytes = Uint8List.view(buf.buffer, buf.offsetInBytes + 4, length);
+    final bytes = Uint8List.fromList(
+      Uint8List.view(buf.buffer, buf.offsetInBytes + 4, length),
+    );
     return LiftRetVal(bytes, length + 4);
   }
 
@@ -1358,535 +1136,357 @@ class FfiConverterUint8List {
   }
 }
 
-const int UNIFFI_RUST_FUTURE_POLL_READY = 0;
-const int UNIFFI_RUST_FUTURE_POLL_MAYBE_READY = 1;
-typedef UniffiRustFutureContinuationCallback = Void Function(Uint64, Int8);
-final _uniffiRustFutureContinuationHandles = UniffiHandleMap<Completer<int>>();
-Future<T> uniffiRustCallAsync<T, F>(
-  Pointer<Void> Function() rustFutureFunc,
-  void Function(
-    Pointer<Void>,
-    Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
-  )
-  pollFunc,
-  F Function(Pointer<Void>, Pointer<RustCallStatus>) completeFunc,
-  void Function(Pointer<Void>) freeFunc,
-  T Function(F) liftFunc, [
-  UniffiRustCallStatusErrorHandler? errorHandler,
-]) async {
-  final rustFuture = rustFutureFunc();
-  final completer = Completer<int>();
-  final handle = _uniffiRustFutureContinuationHandles.insert(completer);
-  final callbackData = Pointer<Void>.fromAddress(handle);
-  late final NativeCallable<UniffiRustFutureContinuationCallback> callback;
-  void repoll() {
-    pollFunc(rustFuture, callback.nativeFunction, callbackData);
-  }
-
-  void onResponse(int data, int pollResult) {
-    if (pollResult == UNIFFI_RUST_FUTURE_POLL_READY) {
-      final readyCompleter = _uniffiRustFutureContinuationHandles.maybeRemove(
-        data,
-      );
-      if (readyCompleter != null && !readyCompleter.isCompleted) {
-        readyCompleter.complete(pollResult);
-      }
-    } else if (pollResult == UNIFFI_RUST_FUTURE_POLL_MAYBE_READY) {
-      repoll();
-    } else {
-      final errorCompleter = _uniffiRustFutureContinuationHandles.maybeRemove(
-        data,
-      );
-      if (errorCompleter != null && !errorCompleter.isCompleted) {
-        errorCompleter.completeError(
-          UniffiInternalError.panicked(
-            "Unexpected poll result from Rust future: \$pollResult",
-          ),
-        );
-      }
-    }
-  }
-
-  callback = NativeCallable<UniffiRustFutureContinuationCallback>.listener(
-    onResponse,
-  );
-  try {
-    repoll();
-    await completer.future;
-    final status = calloc<RustCallStatus>();
-    try {
-      final result = completeFunc(rustFuture, status);
-      checkCallStatus(errorHandler ?? NullRustCallStatusErrorHandler(), status);
-      return liftFunc(result);
-    } finally {
-      calloc.free(status);
-    }
-  } finally {
-    callback.close();
-    _uniffiRustFutureContinuationHandles.maybeRemove(handle);
-    freeFunc(rustFuture);
-  }
-}
-
-typedef UniffiForeignFutureFree = Void Function(Uint64);
-typedef UniffiForeignFutureFreeDart = void Function(int);
-
-class _UniffiForeignFutureState {
-  bool cancelled = false;
-}
-
-final _uniffiForeignFutureHandleMap =
-    UniffiHandleMap<_UniffiForeignFutureState>();
-void _uniffiForeignFutureFree(int handle) {
-  final state = _uniffiForeignFutureHandleMap.maybeRemove(handle);
-  if (state != null) {
-    state.cancelled = true;
-  }
-}
-
-final Pointer<NativeFunction<UniffiForeignFutureFree>>
-_uniffiForeignFutureFreePointer = Pointer.fromFunction<UniffiForeignFutureFree>(
-  _uniffiForeignFutureFree,
-);
-
-final class UniffiForeignFuture extends Struct {
-  @Uint64()
-  external int handle;
-  external Pointer<NativeFunction<UniffiForeignFutureFree>> free;
-}
-
-class UniffiHandleMap<T> {
-  final Map<int, T> _map = {};
-  int _counter = 1;
-  int insert(T obj) {
-    final handle = _counter;
-    _counter += 2;
-    _map[handle] = obj;
-    return handle;
-  }
-
-  T get(int handle) {
-    final obj = _map[handle];
-    if (obj == null) {
-      throw UniffiInternalError(
-        UniffiInternalError.unexpectedStaleHandle,
-        "Handle not found",
-      );
-    }
-    return obj;
-  }
-
-  T remove(int handle) {
-    final obj = maybeRemove(handle);
-    if (obj == null) {
-      throw UniffiInternalError(
-        UniffiInternalError.unexpectedStaleHandle,
-        "Handle not found",
-      );
-    }
-    return obj;
-  }
-
-  T? maybeRemove(int handle) {
-    return _map.remove(handle);
-  }
-}
-
 const _uniffiAssetId = "package:enclavia_dart/uniffi:enclavia_dart_ffi";
-@Native<Pointer<Void> Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Uint64 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
-external Pointer<Void> uniffi_enclavia_ffi_fn_clone_client(
-  Pointer<Void> handle,
+external int uniffi_enclavia_ffi_fn_clone_client(
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
-@Native<Void Function(Pointer<Void>, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
+@Native<Void Function(Uint64, Pointer<RustCallStatus>)>(assetId: _uniffiAssetId)
 external void uniffi_enclavia_ffi_fn_free_client(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
-@Native<Pointer<Void> Function(RustBuffer, RustBuffer, RustBuffer)>(
+@Native<Uint64 Function(RustBuffer, RustBuffer, RustBuffer)>(
   assetId: _uniffiAssetId,
 )
-external Pointer<Void> uniffi_enclavia_ffi_fn_constructor_client_connect(
+external int uniffi_enclavia_ffi_fn_constructor_client_connect(
   RustBuffer url,
   RustBuffer pcrs,
   RustBuffer options,
 );
 
-@Native<
-  Pointer<Void> Function(Pointer<Void>, RustBuffer, RustBuffer, RustBuffer)
->(assetId: _uniffiAssetId)
-external Pointer<Void> uniffi_enclavia_ffi_fn_method_client_fetch(
-  Pointer<Void> ptr,
+@Native<Uint64 Function(Uint64, RustBuffer, RustBuffer, RustBuffer)>(
+  assetId: _uniffiAssetId,
+)
+external int uniffi_enclavia_ffi_fn_method_client_fetch(
+  int ptr,
   RustBuffer method,
   RustBuffer path,
   RustBuffer options,
 );
 
-@Native<RustBuffer Function(Uint64, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
-external RustBuffer ffi_enclavia_ffi_rustbuffer_alloc(
-  int size,
-  Pointer<RustCallStatus> uniffiStatus,
-);
-
-@Native<RustBuffer Function(ForeignBytes, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
-external RustBuffer ffi_enclavia_ffi_rustbuffer_from_bytes(
-  ForeignBytes bytes,
-  Pointer<RustCallStatus> uniffiStatus,
-);
-
-@Native<Void Function(RustBuffer, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
-external void ffi_enclavia_ffi_rustbuffer_free(
-  RustBuffer buf,
-  Pointer<RustCallStatus> uniffiStatus,
-);
-
-@Native<RustBuffer Function(RustBuffer, Uint64, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
-external RustBuffer ffi_enclavia_ffi_rustbuffer_reserve(
-  RustBuffer buf,
-  int additional,
-  Pointer<RustCallStatus> uniffiStatus,
-);
-
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_u8(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_u8(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_u8(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_u8(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_u8(int handle);
 
-@Native<Uint8 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Uint8 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_u8(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_i8(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_i8(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_i8(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_i8(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_i8(int handle);
 
-@Native<Int8 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
+@Native<Int8 Function(Uint64, Pointer<RustCallStatus>)>(assetId: _uniffiAssetId)
 external int ffi_enclavia_ffi_rust_future_complete_i8(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_u16(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_u16(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_u16(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_u16(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_u16(int handle);
 
-@Native<Uint16 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Uint16 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_u16(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_i16(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_i16(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_i16(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_i16(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_i16(int handle);
 
-@Native<Int16 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Int16 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_i16(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_u32(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_u32(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_u32(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_u32(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_u32(int handle);
 
-@Native<Uint32 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Uint32 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_u32(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_i32(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_i32(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_i32(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_i32(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_i32(int handle);
 
-@Native<Int32 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Int32 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_i32(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_u64(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_u64(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_u64(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_u64(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_u64(int handle);
 
-@Native<Uint64 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Uint64 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_u64(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_i64(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_i64(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_i64(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_i64(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_i64(int handle);
 
-@Native<Int64 Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Int64 Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external int ffi_enclavia_ffi_rust_future_complete_i64(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_f32(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_f32(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_f32(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_f32(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_f32(int handle);
 
-@Native<Float Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Float Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external double ffi_enclavia_ffi_rust_future_complete_f32(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_f64(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_f64(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_f64(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_f64(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_f64(int handle);
 
-@Native<Double Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<Double Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external double ffi_enclavia_ffi_rust_future_complete_f64(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_rust_buffer(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_rust_buffer(
-  Pointer<Void> handle,
-);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_rust_buffer(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_rust_buffer(
-  Pointer<Void> handle,
-);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_rust_buffer(int handle);
 
-@Native<RustBuffer Function(Pointer<Void>, Pointer<RustCallStatus>)>(
+@Native<RustBuffer Function(Uint64, Pointer<RustCallStatus>)>(
   assetId: _uniffiAssetId,
 )
 external RustBuffer ffi_enclavia_ffi_rust_future_complete_rust_buffer(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 
 @Native<
   Void Function(
-    Pointer<Void>,
+    Uint64,
     Pointer<NativeFunction<UniffiRustFutureContinuationCallback>>,
-    Pointer<Void>,
+    Uint64,
   )
 >(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_poll_void(
-  Pointer<Void> handle,
+  int handle,
   Pointer<NativeFunction<UniffiRustFutureContinuationCallback>> callback,
-  Pointer<Void> callback_data,
+  int callback_data,
 );
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_cancel_void(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_cancel_void(int handle);
 
-@Native<Void Function(Pointer<Void>)>(assetId: _uniffiAssetId)
-external void ffi_enclavia_ffi_rust_future_free_void(Pointer<Void> handle);
+@Native<Void Function(Uint64)>(assetId: _uniffiAssetId)
+external void ffi_enclavia_ffi_rust_future_free_void(int handle);
 
-@Native<Void Function(Pointer<Void>, Pointer<RustCallStatus>)>(
-  assetId: _uniffiAssetId,
-)
+@Native<Void Function(Uint64, Pointer<RustCallStatus>)>(assetId: _uniffiAssetId)
 external void ffi_enclavia_ffi_rust_future_complete_void(
-  Pointer<Void> handle,
+  int handle,
   Pointer<RustCallStatus> uniffiStatus,
 );
 

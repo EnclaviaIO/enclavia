@@ -31,7 +31,7 @@ dangerous-skip-chain = ["enclavia-ffi/dangerous-skip-chain"]
 [dependencies]
 enclavia-ffi = { path = "../../enclavia-ffi" }
 uniffi = { version = "=0.31.2", features = ["cli"] }
-uniffi-dart = { git = "https://github.com/Uniffi-Dart/uniffi-dart", tag = "v0.2.1+v0.31.2" }
+uniffi-dart = { git = "https://github.com/Uniffi-Dart/uniffi-dart", rev = "dde1fa08016286c3060fa8315a75b50934c3267c" }
 camino = "1.2"
 
 # Reproducible builds: force a single codegen unit, same rationale as
