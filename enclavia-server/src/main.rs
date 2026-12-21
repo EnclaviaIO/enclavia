@@ -1306,6 +1306,10 @@ async fn handle_client_with_timeouts<
     });
 
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    // Every per-request task and stream pump belongs to this session and is
+    // aborted when it ends. A pump blocked writing to a workload that stopped
+    // reading would otherwise keep its socket, queued bytes and permit forever.
+    let mut tasks = tokio::task::JoinSet::new();
     let streams: Arc<std::sync::Mutex<HashMap<u64, mpsc::Sender<StreamCommand>>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut session_err: Option<String> = None;
@@ -1370,6 +1374,8 @@ async fn handle_client_with_timeouts<
             session_start.elapsed().as_millis() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+        // Reap finished tasks so the set only holds live ones.
+        while tasks.try_join_next().is_some() {}
 
         // NEVER log the message body: Data/OpenStream/StreamData
         // carry the decrypted customer traffic (HTTP requests with
@@ -1508,7 +1514,7 @@ async fn handle_client_with_timeouts<
                 let tx = response_tx.clone();
                 let addr = container_addr.clone();
 
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let response = match forward_to_container(&addr, &payload).await {
                         Ok(response_bytes) => ServerMessage::Data {
                             id,
@@ -1607,7 +1613,7 @@ async fn handle_client_with_timeouts<
                 }
                 let streams_for_reap = Arc::clone(&streams);
 
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     pump_bidirectional(id, &addr, payload, tx, cmd_rx).await;
                     streams_for_reap.lock().unwrap().remove(&id);
                     drop(permit);
@@ -1709,6 +1715,7 @@ async fn handle_client_with_timeouts<
     // any final message (such as a channel-gating rejection) before aborting
     // it so a stalled reader can never hold an admission permit indefinitely.
     streams.lock().unwrap().clear();
+    tasks.abort_all();
     drop(response_tx);
     let mut writer_task = writer_task;
     if tokio::time::timeout(timeouts.writer_drain, &mut writer_task)
@@ -3168,6 +3175,89 @@ mod host_input_hardening_tests {
             .expect("silent bidirectional stream must time out");
         assert!(eof.is_err(), "silent bidirectional stream should close");
         server_task.await.unwrap().expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn session_end_aborts_pump_stalled_on_non_reading_workload() {
+        use enclavia_protocol::perform_cbor_handshake_as_initiator;
+        use tokio::net::TcpSocket;
+
+        // A workload that accepts and never reads, with a tiny receive
+        // buffer so the pump's writes stall quickly.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let workload = socket.listen(1).unwrap();
+        let workload_addr = workload.local_addr().unwrap().to_string();
+        let _workload_task = tokio::spawn(async move {
+            let (_s, _) = workload.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let timeouts = SessionTimeouts {
+            client_idle: Duration::from_secs(10),
+            stream_idle: Duration::from_secs(10),
+            write: Duration::from_secs(2),
+            writer_drain: Duration::from_millis(200),
+        };
+        let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+        let nonce = Arc::new(Mutex::new([0u8; 32]));
+        let server_task = tokio::spawn(async move {
+            let _ = handle_client_with_timeouts(
+                server_stream,
+                ChannelKind::Public,
+                workload_addr,
+                None,
+                nonce,
+                Arc::new("/bin/true".into()),
+                0,
+                timeouts,
+            )
+            .await;
+        });
+
+        let (mut transport, _) = perform_cbor_handshake_as_initiator(client_stream)
+            .await
+            .unwrap();
+        transport
+            .send(&ClientMessage::OpenStream {
+                id: 1,
+                payload: b"x".to_vec(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..MAX_IN_FLIGHT {
+            transport
+                .send(&ClientMessage::StreamData {
+                    id: 1,
+                    payload: vec![0u8; 60_000],
+                })
+                .await
+                .unwrap();
+        }
+
+        // The pump is stuck, so some of those bytes stay queued.
+        let full = STREAM_QUEUE_BUDGET_BYTES;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while STREAM_QUEUE_BUDGET.available_permits() == full {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "test setup: no bytes queued, the pump never stalled"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Client goes away: the session must abort the pump and free them.
+        drop(transport);
+        let _ = server_task.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while STREAM_QUEUE_BUDGET.available_permits() != full {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "queued stream bytes not released after the session ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
