@@ -112,6 +112,11 @@ const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// EMFILE) does not spin a CPU core at 100%.
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long an accepted connection may take to finish the Noise handshake.
+/// The admission permit is taken before `accept()`, so without this a client
+/// that connects and never handshakes holds its permit forever.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Per-boot single-use nonce for signed control commands. Initialized to a
 /// random 32 bytes at startup; rotated each time a `Control` message is
 /// processed (success OR failure) to prevent replay.
@@ -1204,7 +1209,10 @@ async fn handle_client_with_timeouts<
 ) -> Result<(), Box<dyn std::error::Error>> {
     info!(?kind, "Client connected, performing handshake");
 
-    let (transport, handshake_hash) = perform_cbor_handshake_as_responder(stream).await?;
+    let (transport, handshake_hash) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, perform_cbor_handshake_as_responder(stream))
+            .await
+            .map_err(|_| format!("client handshake timed out after {HANDSHAKE_TIMEOUT:?}"))??;
     info!("Handshake completed successfully");
 
     // Split the Noise+CBOR transport into independent read and write halves.
