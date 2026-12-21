@@ -1144,7 +1144,7 @@ async fn revoke_self_hosted(
             eprintln!(
                 "Submit rejected (stale nonce): {msg}. Re-running prepare and retrying once."
             );
-            let prep = prepare_checked_revocation(
+            let prep2 = prepare_checked_revocation(
                 client,
                 enclave_id,
                 upgrade_id,
@@ -1153,7 +1153,16 @@ async fn revoke_self_hosted(
                 has_storage,
             )
             .await?;
-            let submission = crate::signer::sign_revoke_submission(signer.as_ref(), &prep)?;
+            // The backend builds revocation payloads deterministically, so an
+            // honest retry returns the same bytes the owner was first shown.
+            if prep2.payload != prep.payload {
+                return Err(CliError::Other(
+                    "refusing to sign the retry: the backend returned a different revocation \
+                     payload than the first prepare"
+                        .into(),
+                ));
+            }
+            let submission = crate::signer::sign_revoke_submission(signer.as_ref(), &prep2)?;
             submitting("Revoking");
             client.revoke_submit(enclave_id, upgrade_id, &submission).await
         }
