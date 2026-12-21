@@ -443,7 +443,7 @@ async fn run_builder(
     recorded_upgrade_target: bool,
 ) -> Result<(PcrTriple, tempfile::TempDir), CliError> {
     let builder_path = std::env::var("BUILDER_PATH").unwrap_or_else(|_| "builder".to_string());
-    // Use an unpredictable 0700 tempdir (auto-cleaned on drop unless the
+    // Use an unpredictable tempdir (auto-cleaned on drop unless the
     // caller keeps it on PCR mismatch) instead of a predictable
     // `/tmp/enclavia-reproduce-<id>` directory vulnerable to local symlink /
     // TOCTOU races.
