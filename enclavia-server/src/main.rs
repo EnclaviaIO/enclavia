@@ -17,7 +17,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{error, info, instrument, trace, warn};
 
 mod attestation;
@@ -1006,20 +1006,22 @@ async fn connect_to_workload(addr: &str) -> std::io::Result<TcpStream> {
 /// the initial `OpenStream` request: extra bytes to write into the TCP, or a
 /// close signal.
 enum StreamCommand {
-    /// Bytes to write, holding their share of [`STREAM_QUEUE_BUDGET`] until
-    /// written or dropped.
-    Data(Vec<u8>, SemaphorePermit<'static>),
+    /// Bytes to write, holding their share of the session's stream budget
+    /// ([`SESSION_STREAM_QUEUE_BYTES`]) until written or dropped.
+    Data(Vec<u8>, OwnedSemaphorePermit),
     Close(StreamHalf),
 }
 
-/// Cap on client bytes queued for workload streams across the whole server.
-/// Each stream queues up to `MAX_IN_FLIGHT` frames and a connection can hold
-/// `MAX_IN_FLIGHT` streams, so without a shared cap clients stalled on a slow
-/// workload could queue gigabytes. A full budget makes `StreamData` wait (the
-/// same backpressure as a full stream queue), it does not drop data.
-const STREAM_QUEUE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-const _: () = assert!(STREAM_QUEUE_BUDGET_BYTES >= MAX_PAYLOAD_SIZE);
-static STREAM_QUEUE_BUDGET: Semaphore = Semaphore::const_new(STREAM_QUEUE_BUDGET_BYTES);
+/// Cap on client bytes one session may have queued for its workload streams.
+/// Each stream queues up to `MAX_IN_FLIGHT` frames and a session can hold
+/// `MAX_IN_FLIGHT` streams, so without a cap a client stalled on a slow
+/// workload could queue hundreds of MiB per connection. The cap is per
+/// session, so one client cannot stall another's streams, and total memory is
+/// bounded by the admission cap. A full budget makes `StreamData` wait (the
+/// same backpressure as a full stream queue); it does not drop data.
+const SESSION_STREAM_QUEUE_BYTES: usize = 1024 * 1024;
+// A `StreamData` payload comes from one Noise message, so it always fits.
+const _: () = assert!(SESSION_STREAM_QUEUE_BYTES >= enclavia_protocol::MAX_NOISE_PLAINTEXT);
 
 /// One-shot forward of a `Data` request: write the payload, read until EOF (or
 /// timeout), and return the full response as a single buffer.
@@ -1306,6 +1308,7 @@ async fn handle_client_with_timeouts<
     });
 
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let stream_budget = Arc::new(Semaphore::new(SESSION_STREAM_QUEUE_BYTES));
     // Every per-request task and stream pump belongs to this session and is
     // aborted when it ends. A pump blocked writing to a workload that stopped
     // reading would otherwise keep its socket, queued bytes and permit forever.
@@ -1639,12 +1642,12 @@ async fn handle_client_with_timeouts<
                             }
                             continue;
                         }
-                        // Size checked above, so it fits in u32 and in the budget.
+                        // One Noise message, so it fits in u32 and in the budget.
                         let queue = async {
-                            let permit = STREAM_QUEUE_BUDGET
-                                .acquire_many(payload.len() as u32)
+                            let permit = Arc::clone(&stream_budget)
+                                .acquire_many_owned(payload.len() as u32)
                                 .await
-                                .expect("STREAM_QUEUE_BUDGET is never closed");
+                                .expect("session stream budget is never closed");
                             tx.send(StreamCommand::Data(payload, permit)).await
                         };
                         match tokio::time::timeout(timeouts.write, queue).await {
@@ -2466,9 +2469,10 @@ mod stream_tests {
 
         // Send a few stream payloads, expect each to come back as StreamData.
         let payloads = [b"hello".to_vec(), b"world".to_vec(), b"ws-tunnel".to_vec()];
+        let budget = Arc::new(Semaphore::new(SESSION_STREAM_QUEUE_BYTES));
         for chunk in &payloads {
-            let permit = STREAM_QUEUE_BUDGET
-                .acquire_many(chunk.len() as u32)
+            let permit = Arc::clone(&budget)
+                .acquire_many_owned(chunk.len() as u32)
                 .await
                 .unwrap();
             cmd_tx
@@ -3178,32 +3182,29 @@ mod host_input_hardening_tests {
     }
 
     #[tokio::test]
-    async fn session_end_aborts_pump_stalled_on_non_reading_workload() {
+    async fn session_end_aborts_in_flight_request_tasks() {
         use enclavia_protocol::perform_cbor_handshake_as_initiator;
-        use tokio::net::TcpSocket;
+        use tokio::net::TcpListener;
 
-        // A workload that accepts and never reads, with a tiny receive
-        // buffer so the pump's writes stall quickly.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(4096).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let workload = socket.listen(1).unwrap();
+        // A workload that reads the request and never answers: the one-shot
+        // `Data` task waits on it, holding the workload socket open.
+        let workload = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let workload_addr = workload.local_addr().unwrap().to_string();
-        let _workload_task = tokio::spawn(async move {
-            let (_s, _) = workload.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(30)).await;
+        let (got_request_tx, got_request_rx) = tokio::sync::oneshot::channel();
+        let workload_task = tokio::spawn(async move {
+            let (mut s, _) = workload.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            assert!(s.read(&mut buf).await.unwrap() > 0);
+            let _ = got_request_tx.send(());
+            // Returns once the server side closes the socket.
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest).await;
         });
 
-        let timeouts = SessionTimeouts {
-            client_idle: Duration::from_secs(10),
-            stream_idle: Duration::from_secs(10),
-            write: Duration::from_secs(2),
-            writer_drain: Duration::from_millis(200),
-        };
-        let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
         let nonce = Arc::new(Mutex::new([0u8; 32]));
         let server_task = tokio::spawn(async move {
-            let _ = handle_client_with_timeouts(
+            let _ = handle_client(
                 server_stream,
                 ChannelKind::Public,
                 workload_addr,
@@ -3211,7 +3212,6 @@ mod host_input_hardening_tests {
                 nonce,
                 Arc::new("/bin/true".into()),
                 0,
-                timeouts,
             )
             .await;
         });
@@ -3220,44 +3220,22 @@ mod host_input_hardening_tests {
             .await
             .unwrap();
         transport
-            .send(&ClientMessage::OpenStream {
+            .send(&ClientMessage::Data {
                 id: 1,
-                payload: b"x".to_vec(),
+                payload: b"request".to_vec(),
             })
             .await
             .unwrap();
-        for _ in 0..MAX_IN_FLIGHT {
-            transport
-                .send(&ClientMessage::StreamData {
-                    id: 1,
-                    payload: vec![0u8; 60_000],
-                })
-                .await
-                .unwrap();
-        }
+        got_request_rx.await.unwrap();
 
-        // The pump is stuck, so some of those bytes stay queued.
-        let full = STREAM_QUEUE_BUDGET_BYTES;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while STREAM_QUEUE_BUDGET.available_permits() == full {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "test setup: no bytes queued, the pump never stalled"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        // Client goes away: the session must abort the pump and free them.
+        // The client goes away. The session must abort the task, which closes
+        // the workload socket now rather than after FORWARD_RESPONSE_TIMEOUT.
         drop(transport);
         let _ = server_task.await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while STREAM_QUEUE_BUDGET.available_permits() != full {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "queued stream bytes not released after the session ended"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), workload_task)
+            .await
+            .expect("workload socket still open after the session ended")
+            .unwrap();
     }
 
     #[tokio::test]
