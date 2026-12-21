@@ -17,7 +17,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc};
 use tracing::{error, info, instrument, trace, warn};
 
 mod attestation;
@@ -1006,9 +1006,20 @@ async fn connect_to_workload(addr: &str) -> std::io::Result<TcpStream> {
 /// the initial `OpenStream` request: extra bytes to write into the TCP, or a
 /// close signal.
 enum StreamCommand {
-    Data(Vec<u8>),
+    /// Bytes to write, holding their share of [`STREAM_QUEUE_BUDGET`] until
+    /// written or dropped.
+    Data(Vec<u8>, SemaphorePermit<'static>),
     Close(StreamHalf),
 }
+
+/// Cap on client bytes queued for workload streams across the whole server.
+/// Each stream queues up to `MAX_IN_FLIGHT` frames and a connection can hold
+/// `MAX_IN_FLIGHT` streams, so without a shared cap clients stalled on a slow
+/// workload could queue gigabytes. A full budget makes `StreamData` wait (the
+/// same backpressure as a full stream queue), it does not drop data.
+const STREAM_QUEUE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(STREAM_QUEUE_BUDGET_BYTES >= MAX_PAYLOAD_SIZE);
+static STREAM_QUEUE_BUDGET: Semaphore = Semaphore::const_new(STREAM_QUEUE_BUDGET_BYTES);
 
 /// One-shot forward of a `Data` request: write the payload, read until EOF (or
 /// timeout), and return the full response as a single buffer.
@@ -1132,7 +1143,8 @@ async fn pump_bidirectional(
 
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(StreamCommand::Data(bytes)) => {
+                    // The budget permit is released once the bytes are written.
+                    Some(StreamCommand::Data(bytes, _permit)) => {
                         if let Err(e) = tcp_w.write_all(&bytes).await {
                             let _ = response_tx
                                 .send(ServerMessage::Error { id, message: e.to_string() })
@@ -1621,12 +1633,15 @@ async fn handle_client_with_timeouts<
                             }
                             continue;
                         }
-                        match tokio::time::timeout(
-                            timeouts.write,
-                            tx.send(StreamCommand::Data(payload)),
-                        )
-                        .await
-                        {
+                        // Size checked above, so it fits in u32 and in the budget.
+                        let queue = async {
+                            let permit = STREAM_QUEUE_BUDGET
+                                .acquire_many(payload.len() as u32)
+                                .await
+                                .expect("STREAM_QUEUE_BUDGET is never closed");
+                            tx.send(StreamCommand::Data(payload, permit)).await
+                        };
+                        match tokio::time::timeout(timeouts.write, queue).await {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => {
                                 streams.lock().unwrap().remove(&id);
@@ -2445,8 +2460,12 @@ mod stream_tests {
         // Send a few stream payloads, expect each to come back as StreamData.
         let payloads = [b"hello".to_vec(), b"world".to_vec(), b"ws-tunnel".to_vec()];
         for chunk in &payloads {
+            let permit = STREAM_QUEUE_BUDGET
+                .acquire_many(chunk.len() as u32)
+                .await
+                .unwrap();
             cmd_tx
-                .send(StreamCommand::Data(chunk.clone()))
+                .send(StreamCommand::Data(chunk.clone(), permit))
                 .await
                 .unwrap();
         }
