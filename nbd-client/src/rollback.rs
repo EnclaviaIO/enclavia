@@ -2404,6 +2404,41 @@ where
         pinned.extend_from_slice(&secondary);
     }
 
+    // A non-standard `hdr_size` can hide a fallen-back secondary header inside
+    // the primary header's padding (which is part of the pinned span), so scan
+    // every standard secondary offset below `expected` even when it lies
+    // inside `pinned`. Only the already-validated slot at `hdr_size` may carry
+    // LUKS/SKUL magic.
+    for &sec_off in LUKS2_SECONDARY_OFFSETS {
+        if sec_off.saturating_add(LUKS2_BINARY_HEADER_LEN) > expected {
+            break;
+        }
+        if sec_off == hdr_size {
+            continue;
+        }
+        let magic_matches = if sec_off.saturating_add(6) <= pinned.len() as u64 {
+            let off = sec_off as usize;
+            let magic = &pinned[off..off + 6];
+            magic == LUKS2_MAGIC || magic == LUKS2_SECONDARY_MAGIC
+        } else {
+            let probe = nbd_read_range(
+                stream,
+                BOOT_HDR_READ_HANDLE,
+                sec_off,
+                LUKS2_BINARY_HEADER_LEN as u32,
+            )
+            .await?;
+            probe[0..6] == LUKS2_MAGIC || probe[0..6] == LUKS2_SECONDARY_MAGIC
+        };
+        if magic_matches {
+            return Err(format!(
+                "boot verify: unexpected LUKS2 header at secondary offset {sec_off} inside the \
+                 formatted volume's header area (fallback-header attack); refusing to serve"
+            )
+            .into());
+        }
+    }
+
     info!(
         data_offset = expected,
         pinned_bytes = pinned.len(),
@@ -5290,6 +5325,48 @@ mod luks_header_pin_tests {
             .unwrap_err();
         assert!(err.to_string().contains("non-zero non-LUKS2"), "{err}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_luks_data_offset_rejects_secondary_header_hidden_in_primary_padding() {
+        // Crafted primary header with hdr_size=32 KiB whose JSON terminates
+        // early, hiding a SKUL header at the standard 16 KiB fallback offset
+        // inside the primary padding. Boot must reject it even though the
+        // bytes are inside the span it is about to pin.
+        let mut disk = vec![0u8; 64 * 1024];
+        let primary = make_luks2_header(LUKS2_MAGIC, 32768, DATA_OFFSET);
+        disk[..32768].copy_from_slice(&primary);
+        let hidden = make_luks2_header(LUKS2_SECONDARY_MAGIC, 16384, 32 * 1024 * 1024);
+        disk[16384..32768].copy_from_slice(&hidden);
+
+        let (mut client, mut host) = duplex(128 * 1024);
+        let server = tokio::spawn(async move {
+            loop {
+                let mut req = [0u8; 28];
+                if host.read_exact(&mut req).await.is_err() {
+                    break;
+                }
+                let handle = u64::from_be_bytes(req[8..16].try_into().unwrap());
+                let offset = u64::from_be_bytes(req[16..24].try_into().unwrap()) as usize;
+                let len = u32::from_be_bytes(req[24..28].try_into().unwrap()) as usize;
+                let mut reply = [0u8; 16];
+                reply[0..4].copy_from_slice(&nbd::NBD_SIMPLE_REPLY_MAGIC.to_be_bytes());
+                reply[8..16].copy_from_slice(&handle.to_be_bytes());
+                host.write_all(&reply).await.unwrap();
+                let mut slice = vec![0u8; len];
+                if offset < disk.len() {
+                    let avail = std::cmp::min(len, disk.len() - offset);
+                    slice[..avail].copy_from_slice(&disk[offset..offset + avail]);
+                }
+                host.write_all(&slice).await.unwrap();
+            }
+        });
+
+        let err = verify_luks_data_offset(&mut client, DATA_OFFSET)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected LUKS2 header"), "{err}");
+        server.abort();
     }
 
     #[tokio::test]
