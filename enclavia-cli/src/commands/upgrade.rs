@@ -1125,10 +1125,17 @@ async fn revoke_self_hosted(
         .ok_or_else(|| CliError::Other("enclave has no control_public_key".into()))?;
     let enclave_uuid = Uuid::parse_str(enclave_id)
         .map_err(|e| CliError::Other(format!("invalid enclave id {enclave_id:?}: {e}")))?;
+    let has_storage = crate::commands::reproduce::row_has_storage(enclave);
 
-    let prep =
-        prepare_checked_revocation(client, enclave_id, upgrade_id, enclave_uuid, &control_pubkey)
-            .await?;
+    let prep = prepare_checked_revocation(
+        client,
+        enclave_id,
+        upgrade_id,
+        enclave_uuid,
+        &control_pubkey,
+        has_storage,
+    )
+    .await?;
     eprintln!("Revoking upgrade {upgrade_id}. Two signatures are required.");
     let submission = crate::signer::sign_revoke_submission(signer.as_ref(), &prep)?;
     submitting("Revoking");
@@ -1143,6 +1150,7 @@ async fn revoke_self_hosted(
                 upgrade_id,
                 enclave_uuid,
                 &control_pubkey,
+                has_storage,
             )
             .await?;
             let submission = crate::signer::sign_revoke_submission(signer.as_ref(), &prep)?;
@@ -1156,12 +1164,19 @@ async fn revoke_self_hosted(
 /// `revoke/prepare`, then [`check_revocation_target`] against the staged
 /// upgrade and the enclave's chain, printing what will be cancelled. Only a
 /// payload that passes is returned for signing.
+///
+/// The signed command also carries `rollback`, which the enclave acts on as
+/// is. A confirmed upgrade of a storage enclave always added a LUKS keyslot
+/// for the new KMS key, so the revocation must remove it: `rollback` must
+/// equal `has_storage`. A backend that cleared it would leave the revoked
+/// image able to unlock the volume.
 async fn prepare_checked_revocation(
     client: &ApiClient,
     enclave_id: &str,
     upgrade_id: &str,
     enclave_uuid: Uuid,
     control_pubkey: &[u8; 65],
+    has_storage: bool,
 ) -> Result<enclavia_protocol::custody::RevokePrepareResponse, CliError> {
     let prep = client.revoke_prepare(enclave_id, upgrade_id).await?;
     let staged = client.get_upgrade(enclave_id, upgrade_id).await?;
@@ -1180,7 +1195,22 @@ async fn prepare_checked_revocation(
         &chain,
         Utc::now(),
     )?;
+    if prep.rollback != has_storage {
+        return Err(CliError::Other(format!(
+            "refusing to sign: backend set storage rollback={} but the enclave {} storage",
+            prep.rollback,
+            if has_storage { "has" } else { "has no" }
+        )));
+    }
     print_revocation_target(&target);
+    eprintln!(
+        "  rollback:    {}",
+        if prep.rollback {
+            "yes (remove the upgrade's LUKS keyslot)"
+        } else {
+            "no (no storage)"
+        }
+    );
     Ok(prep)
 }
 
