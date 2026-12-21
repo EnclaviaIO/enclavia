@@ -82,15 +82,6 @@ impl UpgradedStream {
         }
     }
 
-    /// Stream id assigned by the in-enclave server. The SDK uses this
-    /// internally to send close frames; downstream callers shouldn't need
-    /// to look at it, but it's `pub(crate)` so the HTTP upgrade path in
-    /// `client.rs` can keep working without re-fetching the id off the
-    /// `OpenStream` reply.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     /// Pull the next decrypted `StreamData` chunk out of the background
     /// transport task. Used by `Client::upgrade` to parse the HTTP head
     /// before handing the stream to the caller; ordinary callers should
@@ -109,6 +100,16 @@ impl UpgradedStream {
                 }
             }
         }
+    }
+
+    /// Best-effort close of both halves over the command channel this stream
+    /// was opened on (never the client's current channel, which may belong to
+    /// a newer reconnected transport with overlapping stream ids).
+    pub(crate) fn close_both_best_effort(&self) {
+        let _ = self.cmd_tx.try_send(OutboundCommand::StreamClose {
+            id: self.id,
+            half: StreamHalf::Both,
+        });
     }
 
     /// Push bytes back to the front of the read buffer so the next

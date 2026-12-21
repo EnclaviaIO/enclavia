@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use enclavia_protocol::{ClientMessage, ServerMessage, StreamHalf};
+use enclavia_protocol::{ClientMessage, ServerMessage};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::info;
 use url::Url;
@@ -186,11 +186,6 @@ impl Client {
 
         let raw = http::serialize_request(method, path, &hdrs, None)?;
         let mut stream = self.open_stream(raw).await?;
-        // The stream's id and the cmd_tx are private. We grab them via the
-        // accessors we need: the byte-pump's accumulator + recv loop is
-        // sufficient for HTTP head parsing, since the SDK pushes the leftover
-        // bytes back into the same UpgradedStream's read buffer.
-        let id = stream.id();
 
         // Accumulate StreamData chunks until we can parse the response head.
         // The server treats the stream as opaque bytes — any HTTP awareness
@@ -201,10 +196,7 @@ impl Client {
                 Some(pair) => break pair,
                 None => {
                     if head_buf.len() >= MAX_UPGRADE_HEAD {
-                        let _ = self
-                            .current_cmd_tx()
-                            .await
-                            .try_send(OutboundCommand::StreamClose { id, half: StreamHalf::Both });
+                        stream.close_both_best_effort();
                         return Err(Error::HttpParse(format!(
                             "response head exceeded {MAX_UPGRADE_HEAD} bytes before \\r\\n\\r\\n"
                         )));
@@ -225,10 +217,7 @@ impl Client {
             // verbatim so the caller can decide what to do. Dropping `stream`
             // here is incidental: its Drop fires a StreamClose{Both} too, but
             // we send one eagerly so the close races the head into the wire.
-            let _ = self
-                .current_cmd_tx()
-                .await
-                .try_send(OutboundCommand::StreamClose { id, half: StreamHalf::Both });
+            stream.close_both_best_effort();
             // Truncate the buffer to the head so callers only see what the
             // workload produced as its HTTP response, not any trailing body.
             head_buf.truncate(head_len);

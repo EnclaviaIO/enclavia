@@ -267,8 +267,29 @@ pub(crate) async fn run_transport(
                         match send_request_frames(&mut ws, &mut transport, &mut write_buf, id, &payload).await {
                             Ok(()) => {
                                 streams.insert(id, StreamEntry { tx: stream_tx, terminal_err });
-                                let _ = id_tx.send(Ok(id));
-                                trace!(id, "Sent OpenStream");
+                                if id_tx.send(Ok(id)).is_err() {
+                                    // Caller cancelled/dropped before learning the id:
+                                    // undo the local stream and tell the server to close it.
+                                    streams.remove(&id);
+                                    let close = ClientMessage::StreamClose {
+                                        id,
+                                        half: StreamHalf::Both,
+                                    };
+                                    match send_cbor(&mut ws, &mut transport, &mut write_buf, &close).await {
+                                        Ok(()) => {}
+                                        Err(SendOutcome::PreEncrypt(e)) => {
+                                            warn!(id, error = %e, "Failed to encode StreamClose for cancelled OpenStream");
+                                        }
+                                        Err(SendOutcome::TransportFatal(e)) => {
+                                            warn!(id, error = %e, "Transport send failed closing cancelled OpenStream, tearing down channel");
+                                            notify_all_closed(&mut pending, &mut streams);
+                                            ws.close().await;
+                                            break 'transport;
+                                        }
+                                    }
+                                } else {
+                                    trace!(id, "Sent OpenStream");
+                                }
                             }
                             Err(SendOutcome::PreEncrypt(e)) => {
                                 let _ = id_tx.send(Err(e));
