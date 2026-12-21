@@ -213,7 +213,7 @@ async fn route_with_retries(
         // stepped down mid-call, or rejected us as a non-voter) or a failed mesh
         // call (the leader is unreachable / mid-reconnect) also falls through
         // to a retry, where the hint may have changed.
-        if let Some(leader) = raft.leader_name().await {
+        if let Some(leader) = raft.leader_record().await {
             match forward_to(mesh, &leader, session_key, control_pubkey, request.clone()).await {
                 Forwarded::Answer(answered) if !is_retryable(&answered) => {
                     routes().forwarded.fetch_add(1, Ordering::Relaxed);
@@ -223,7 +223,7 @@ async fn route_with_retries(
                 Forwarded::TimedOut => {
                     routes().unavailable.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
-                        leader = %leader,
+                        leader = %leader.name,
                         timeout = ?FORWARD_CALL_TIMEOUT,
                         "forwarded request not answered in time; answering Unavailable"
                     );
@@ -280,7 +280,7 @@ enum Forwarded {
 /// send it to `leader` over the mesh, decode the [`ForwardedClientResponse`].
 async fn forward_to(
     mesh: &crate::mesh::Mesh,
-    leader: &str,
+    leader: &crate::raft::MemberRecord,
     session_key: PcrKey,
     control_pubkey: [u8; CONTROL_PUBKEY_LEN],
     request: Request,
@@ -296,7 +296,12 @@ async fn forward_to(
     if ciborium::into_writer(&msg, &mut buf).is_err() {
         return Forwarded::Failed;
     }
-    let reply = match tokio::time::timeout(FORWARD_CALL_TIMEOUT, mesh.call(leader, buf)).await {
+    let reply = match tokio::time::timeout(
+        FORWARD_CALL_TIMEOUT,
+        mesh.call_verified(&leader.name, &leader.pubkey, buf),
+    )
+    .await
+    {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) => return Forwarded::Failed,
         Err(_) => return Forwarded::TimedOut,

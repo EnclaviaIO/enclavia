@@ -739,6 +739,20 @@ impl RaftHandle {
         self.name_of_committed(id).await
     }
 
+    /// The committed [`MemberRecord`] (name + attested instance pubkey) of the
+    /// node this node currently believes is the leader, if any. Used to bind
+    /// forwarded client RPCs to the committed leader identity rather than
+    /// routing by name alone.
+    pub async fn leader_record(&self) -> Option<MemberRecord> {
+        let id = self.raft.current_leader().await?;
+        let metrics = self.raft.metrics().borrow().clone();
+        metrics
+            .membership_config
+            .membership()
+            .get_node(&id)
+            .cloned()
+    }
+
     /// The routing name committed for `id` in the current membership, if `id`
     /// is a member. Reads the replicated [`MemberRecord`]s out of
     /// `metrics.membership_config`; returns `None` for a non-member id.
