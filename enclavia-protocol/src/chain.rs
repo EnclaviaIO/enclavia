@@ -851,7 +851,13 @@ fn validate_boot(
                 .map_err(|e| {
                     ChainValidationError::CorruptStoredPayload(ChainLinkKind::Boot, e.to_string())
                 })?;
-            if prev_payload.image_digest == parsed.image_digest {
+            // A reboot of the same build has the same image digest AND the
+            // same PCRs. A rebuild of the same image (e.g. an upgrade that
+            // only changes the platform) has new PCRs: it is a new version
+            // and must append, or its promotion is never recorded.
+            if prev_payload.image_digest == parsed.image_digest
+                && prev_payload.pcrs == parsed.pcrs
+            {
                 return Ok(Outcome::Dedup);
             }
             if !ctx.upgradable {
@@ -3825,6 +3831,52 @@ mod tests {
             walk.outcomes[4].is_err(),
             "switching from v3 to sibling v2 must fail validation"
         );
+    }
+
+    /// A config-only upgrade can keep the same Docker image digest while
+    /// changing PCRs; its promotion boot must Append and advance lineage, not
+    /// silently dedup against the previous boot.
+    #[test]
+    fn same_image_digest_upgrade_advances_promotion() {
+        let (sk, pk) = keypair();
+        let id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let t0 = now - Duration::days(20);
+        let t1 = now - Duration::days(5);
+
+        let boot_v1 = boot_link_at(id, "sha256:same", 0x10, t0);
+        let up = upgrade_link_between(
+            id,
+            0x10,
+            0x20,
+            "sha256:same",
+            &sk,
+            t0 + Duration::days(7),
+            now + Duration::days(30),
+        );
+        let boot_v2 = boot_link_at(id, "sha256:same", 0x20, t1);
+        let links: Vec<RecordedLink> = [(boot_v1, t0), (up, t0), (boot_v2, t1)]
+            .into_iter()
+            .map(|(link, at)| RecordedLink {
+                link,
+                recorded_at: Some(at),
+            })
+            .collect();
+
+        let v2_pcrs = pcrs_hex_from_seed(0x20);
+        let walk = validate_chain(
+            &links,
+            &id,
+            &v2_pcrs,
+            "sha256:same",
+            Some(&pk),
+            true,
+            now,
+            true,
+        );
+        assert!(walk.outcomes.iter().all(|o| o.is_ok()), "{:?}", walk.outcomes);
+        assert_eq!(walk.final_pcrs, Some(v2_pcrs));
+        assert!(walk.tip_matches_row);
     }
 
     /// A same-version reboot (matching PCR0-2) that carries different user
