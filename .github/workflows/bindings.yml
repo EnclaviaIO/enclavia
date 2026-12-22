@@ -70,8 +70,8 @@ jobs:
         run: |
           set -euo pipefail
           nix develop .#dart --command ./enclavia-dart/scripts/generate_bindings.sh
-          git diff --exit-code -- enclavia-dart/lib/enclavia_ffi.dart || {
-            echo "::error::enclavia-dart/lib/enclavia_ffi.dart is stale; run enclavia-dart/scripts/generate_bindings.sh and commit the result"
+          git diff --exit-code -- enclavia-dart/lib/enclavia_ffi.dart enclavia-dart/lib/uniffi_runtime.dart || {
+            echo "::error::enclavia-dart/lib/{enclavia_ffi,uniffi_runtime}.dart are stale; run enclavia-dart/scripts/generate_bindings.sh and commit the result"
             exit 1
           }
 
