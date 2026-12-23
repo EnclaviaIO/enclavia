@@ -505,6 +505,11 @@ pub struct RegionWatch {
     inner: Mutex<RegionWatchInner>,
 }
 
+/// Hard cap on retained superblock commitment history entries. Bounds memory
+/// if a hostile storage host stalls a watched superblock read indefinitely
+/// while newer commits continue landing.
+const MAX_SB_HISTORY: usize = 1024;
+
 /// Maximum retained LUKS2 header snapshots in `luks_history` (bounds memory
 /// even if a pathological burst of header writes races a slow read).
 const MAX_LUKS_HISTORY: usize = 64;
@@ -753,6 +758,21 @@ impl RegionWatch {
         i.pending.insert(handle, (seq, commitment));
     }
 
+    fn prune_sb_history(i: &mut RegionWatchInner) {
+        let floor = i
+            .reads
+            .values()
+            .map(|w| w.accept_from_seq)
+            .min()
+            .unwrap_or_else(|| i.history.back().map(|(s, _)| *s).unwrap_or(0));
+        while i.history.len() > 1 {
+            if i.history[0].0 >= floor && i.history.len() <= MAX_SB_HISTORY {
+                break;
+            }
+            i.history.pop_front();
+        }
+    }
+
     /// PinOk (pin actor): move the write's commitment from pending to
     /// history, then prune history entries too old to ever be an
     /// acceptable answer again: with reads in flight, the floor is the
@@ -760,7 +780,8 @@ impl RegionWatch {
     /// with none, the floor is the newest entry (older content can only
     /// ever be served to a read issued before it was superseded, and no
     /// such read exists). Keeps the per-read scan bounded instead of
-    /// growing with every commit.
+    /// growing with every commit, and enforces [`MAX_SB_HISTORY`] even if a
+    /// hostile host stalls a read indefinitely.
     pub fn commit(&self, handle: u64) {
         let mut i = self.inner.lock().unwrap();
         let Some((seq, c)) = i.pending.remove(&handle) else {
@@ -771,18 +792,7 @@ impl RegionWatch {
             return;
         };
         i.history.push_back((seq, c));
-        let floor = i
-            .reads
-            .values()
-            .map(|w| w.accept_from_seq)
-            .min()
-            .unwrap_or(seq);
-        while i.history.len() > 1 {
-            if i.history[0].0 >= floor {
-                break;
-            }
-            i.history.pop_front();
-        }
+        Self::prune_sb_history(&mut i);
     }
 
     /// Reply-side: the payload offset recorded for `handle`, if this read
@@ -813,6 +823,7 @@ impl RegionWatch {
             || i.pending
                 .values()
                 .any(|(s, c)| *s >= w.accept_from_seq && *c == hash);
+        Self::prune_sb_history(&mut i);
         if fresh {
             Ok(())
         } else {
@@ -824,8 +835,9 @@ impl RegionWatch {
         }
     }
 
-    /// A read ended without verification (host error reply): drop the
-    /// watch entries so they cannot linger.
+    /// Drop watch entries for `handle`. Retained for unit tests; runtime
+    /// `gated_reply_proxy` now fail-stops on watched read errors instead.
+    #[cfg(test)]
     pub fn drop_read(&self, handle: u64) {
         let mut i = self.inner.lock().unwrap();
         i.reads.remove(&handle);
@@ -1122,6 +1134,10 @@ pub fn pin_error_is_unavailable(e: &ClientError) -> bool {
 /// property the anti-rollback design rests on.
 pub const SYNC_UNAVAILABLE_BUDGET: Duration = Duration::from_secs(300);
 
+/// Wall-clock ceiling for tolerating `Rpc(Unavailable)` on boot-time `Get`
+/// and `Register` RPCs (e.g. a brief Raft leader election during enclave boot).
+pub const SYNC_BOOT_UNAVAILABLE_BUDGET: Duration = Duration::from_secs(60);
+
 /// Pause between re-submissions while the oracle is answering
 /// `Unavailable`. Short enough to catch the quorum coming back promptly,
 /// long enough not to hammer a cluster that is already degraded.
@@ -1238,7 +1254,17 @@ where
                 .to_string(),
         )),
         Ok(Err(ClientError::Rpc(RpcError::VersionConflict))) => {
-            *expected = disambiguate_conflict(oracle, key, commitment).await?;
+            let expected_next = expected
+                .0
+                .checked_add(1)
+                .map(Version)
+                .ok_or_else(|| {
+                    (
+                        PinFailure::Fatal,
+                        "pin version overflow (u64::MAX); refusing to keep serving".to_string(),
+                    )
+                })?;
+            *expected = disambiguate_conflict(oracle, key, commitment, expected_next).await?;
             Ok(())
         }
         Ok(Err(e)) => Err((classify_pin_error(&e), format!("pin rpc failed: {e}"))),
@@ -1541,11 +1567,20 @@ where
             let luks_watched = watch.has_luks_read(handle);
             if sb_offset.is_some() || luks_watched {
                 if error != 0 {
-                    watch.drop_read(handle);
-                    to_kernel.write_all(&header).await?;
-                    to_kernel.flush().await?;
-                    warn!(error, handle, "NBD read reply errored");
-                    continue;
+                    // Fail-stop on any host-reported error for a watched
+                    // primary-superblock or LUKS2-header read: forwarding
+                    // EIO to the kernel would let btrfs/cryptsetup fall back
+                    // to an unwatched backup superblock or secondary header.
+                    return Err(format!(
+                        "fatal: host returned NBD error {error} on watched {} read \
+                         (handle {handle}); refusing to allow fallback to unwatched copy",
+                        if sb_offset.is_some() {
+                            "superblock"
+                        } else {
+                            "LUKS2 header"
+                        }
+                    )
+                    .into());
                 }
                 let mut payload = vec![0u8; len as usize];
                 from_host.read_exact(&mut payload).await?;
@@ -1869,37 +1904,41 @@ where
     }
 }
 
-/// Resolve a `VersionConflict` with a `Get`: did an earlier attempt of
-/// OUR OWN pin commit before its ack was lost, or is a different writer
-/// ahead of us (a fork)?
+/// Resolve a `VersionConflict` (or `AlreadyRegistered`) with a `Get`: did an
+/// earlier attempt of THIS client already land at `expected_version`?
 ///
-/// This is the disambiguation the runtime pinner has always done; it
-/// lives here as a free function over [`BootOracle`] because the boot
-/// registration path needs exactly the same answer. Returns the key's
-/// current version when the cluster holds OUR commitment.
-///
-/// SAFETY: the tolerance is strictly "the oracle already holds the very
-/// commitment we are trying to write", which is indistinguishable from
-/// our write having succeeded — the anti-rollback invariant (the served
-/// device's superblock is the pinned one) holds either way. Any OTHER
-/// commitment means a second live writer owns the key and stays
-/// fail-stop, as does a `Get` we cannot complete.
+/// SAFETY: the tolerance is strictly "the oracle holds the exact commitment we
+/// tried to write AT `expected_version`" (`expected + 1` for a Pin, `0` for
+/// initial Register). Any other commitment OR any other version means another
+/// live writer touched this key and stays fail-stop.
 pub async fn disambiguate_conflict<O>(
     oracle: &mut O,
     key: PcrKey,
     commitment: [u8; 32],
+    expected_version: Version,
 ) -> Result<Version, (PinFailure, String)>
 where
     O: BootOracle,
 {
     match tokio::time::timeout(SYNC_RPC_TIMEOUT, oracle.get(key)).await {
-        Ok(Ok((current, version))) if current == Commitment(commitment) => {
+        Ok(Ok((current, version)))
+            if current == Commitment(commitment) && version == expected_version =>
+        {
             info!(
                 version = version.0,
                 "pin version conflict resolved: our earlier attempt had already committed"
             );
             Ok(version)
         }
+        Ok(Ok((current, version))) if current == Commitment(commitment) => Err((
+            PinFailure::Fatal,
+            format!(
+                "pin version conflict: cluster holds matching commitment at version {} \
+                 (expected {}); registration raced or another writer owns this key — \
+                 volume fork detected, refusing to serve",
+                version.0, expected_version.0
+            ),
+        )),
         Ok(Ok((_current, version))) => Err((
             PinFailure::Fatal,
             format!(
@@ -1919,6 +1958,100 @@ where
             PinFailure::Session,
             "conflict-disambiguation Get timed out (synchronizer unreachable)".to_string(),
         )),
+    }
+}
+
+/// Issue a boot-time `Get`, retrying transient `RpcError::Unavailable`
+/// responses (e.g. a brief Raft leader election during startup) within
+/// [`SYNC_BOOT_UNAVAILABLE_BUDGET`].
+async fn boot_get_with_retry<O: BootOracle>(
+    oracle: &mut O,
+    key: PcrKey,
+    label: &str,
+) -> Result<GetOutcome, FatalError> {
+    let mut unavailable_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let result = tokio::time::timeout(SYNC_RPC_TIMEOUT, oracle.get(key))
+            .await
+            .map_err(|_| {
+                format!(
+                    "{label}: Get timed out after {SYNC_RPC_TIMEOUT:?} \
+                     (synchronizer unreachable)"
+                )
+            })?;
+        match result {
+            Err(ClientError::Rpc(RpcError::Unavailable)) => {
+                let deadline = *unavailable_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + SYNC_BOOT_UNAVAILABLE_BUDGET
+                });
+                if tokio::time::Instant::now() + SYNC_UNAVAILABLE_BACKOFF >= deadline {
+                    return Err(format!(
+                        "{label}: synchronizer Get still Unavailable after \
+                         {SYNC_BOOT_UNAVAILABLE_BUDGET:?}"
+                    )
+                    .into());
+                }
+                warn!(
+                    backoff = ?SYNC_UNAVAILABLE_BACKOFF,
+                    "{label}: synchronizer Get returned Unavailable; retrying"
+                );
+                tokio::time::sleep(SYNC_UNAVAILABLE_BACKOFF).await;
+            }
+            other => {
+                return get_outcome(other)
+                    .map_err(|e| format!("{label}: synchronizer Get failed: {e}").into());
+            }
+        }
+    }
+}
+
+/// Issue a boot-time `Register`, retrying transient `RpcError::Unavailable`
+/// responses within [`SYNC_BOOT_UNAVAILABLE_BUDGET`]. An `AlreadyRegistered`
+/// after a lost ack is disambiguated against our own commitment at `Version(0)`.
+async fn boot_register_with_retry<O: BootOracle>(
+    oracle: &mut O,
+    key: PcrKey,
+    commitment: Commitment,
+) -> Result<(), FatalError> {
+    let mut unavailable_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let result = tokio::time::timeout(SYNC_RPC_TIMEOUT, oracle.register(key, commitment))
+            .await
+            .map_err(|_| {
+                format!(
+                    "boot verify: Register timed out after {SYNC_RPC_TIMEOUT:?} \
+                     (synchronizer unreachable)"
+                )
+            })?;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(ClientError::Rpc(RpcError::Unavailable)) => {
+                let deadline = *unavailable_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + SYNC_BOOT_UNAVAILABLE_BUDGET
+                });
+                if tokio::time::Instant::now() + SYNC_UNAVAILABLE_BACKOFF >= deadline {
+                    return Err(format!(
+                        "boot verify: Register still Unavailable after \
+                         {SYNC_BOOT_UNAVAILABLE_BUDGET:?}"
+                    )
+                    .into());
+                }
+                warn!(
+                    backoff = ?SYNC_UNAVAILABLE_BACKOFF,
+                    "boot verify: synchronizer Register returned Unavailable; retrying"
+                );
+                tokio::time::sleep(SYNC_UNAVAILABLE_BACKOFF).await;
+            }
+            Err(ClientError::Rpc(RpcError::AlreadyRegistered)) => {
+                disambiguate_conflict(oracle, key, commitment.0, Version(0))
+                    .await
+                    .map_err(|(_, msg)| {
+                        format!("boot verify: Register found the key registered: {msg}")
+                    })?;
+                return Ok(());
+            }
+            Err(e) => return Err(format!("boot verify: Register failed: {e}").into()),
+        }
     }
 }
 
@@ -1946,15 +2079,7 @@ where
     O: BootOracle,
     F: std::future::Future<Output = Option<ChainLink>>,
 {
-    let result = tokio::time::timeout(SYNC_RPC_TIMEOUT, oracle.get(key))
-        .await
-        .map_err(|_| {
-            format!(
-                "boot verify: Get timed out after {SYNC_RPC_TIMEOUT:?} (synchronizer unreachable)"
-            )
-        })?;
-    let outcome =
-        get_outcome(result).map_err(|e| format!("boot verify: synchronizer Get failed: {e}"))?;
+    let outcome = boot_get_with_retry(oracle, key, "boot verify").await?;
 
     match boot_decision(region, &outcome, role) {
         BootDecision::Serve => {
@@ -1967,43 +2092,7 @@ where
         BootDecision::RegisterThenServe => {
             info!("boot verify: fresh device, registering with the synchronizer");
             let commitment = Commitment(commitment_of_region(region));
-            let result = tokio::time::timeout(SYNC_RPC_TIMEOUT, oracle.register(key, commitment))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "boot verify: Register timed out after {SYNC_RPC_TIMEOUT:?} \
-                         (synchronizer unreachable)"
-                    )
-                })?;
-            match result {
-                Ok(()) => {}
-                // At-least-once, like a pin: an earlier attempt of THIS
-                // registration can commit and still lose its answer (the
-                // oracle re-submits a write it answered `Unavailable`), and
-                // the next attempt then finds the key registered. The `Get`
-                // settles it: our own commitment at version 0 is our
-                // registration; anything else is a second writer, fail-stop.
-                Err(ClientError::Rpc(RpcError::AlreadyRegistered)) => {
-                    let version = disambiguate_conflict(oracle, key, commitment.0)
-                        .await
-                        .map_err(|(_, msg)| {
-                            format!("boot verify: Register found the key registered: {msg}")
-                        })?;
-                    if version != Version(0) {
-                        // Get said NotFound, but the key now holds our
-                        // commitment past version 0: another session
-                        // registered and pinned it in between. Two live
-                        // writers for one key can only corrupt each other.
-                        return Err(format!(
-                            "boot verify: registration raced (the key is at version {} \
-                             != 0); another session owns this key",
-                            version.0
-                        )
-                        .into());
-                    }
-                }
-                Err(e) => return Err(format!("boot verify: Register failed: {e}").into()),
-            }
+            boot_register_with_retry(oracle, key, commitment).await?;
             Ok(Version(0))
         }
         BootDecision::TransitionOrFailStop(reason) => {
@@ -2128,16 +2217,7 @@ where
     // no longer survivable answers (TransitionOk just told us the pin
     // exists under our key, so a second NotFound is oracle inconsistency,
     // and looping or registering would weaken the verdict).
-    let result = tokio::time::timeout(SYNC_RPC_TIMEOUT, oracle.get(key))
-        .await
-        .map_err(|_| {
-            format!(
-                "boot verify: post-transition Get timed out after {SYNC_RPC_TIMEOUT:?} \
-                 (synchronizer unreachable)"
-            )
-        })?;
-    let outcome =
-        get_outcome(result).map_err(|e| format!("boot verify: post-transition Get failed: {e}"))?;
+    let outcome = boot_get_with_retry(oracle, key, "boot verify: post-transition").await?;
     match boot_decision(region, &outcome, ImageRole::UpgradeTarget) {
         BootDecision::Serve => {
             info!("boot verify: superblock matches the migrated pinned commitment; serving");
@@ -4636,6 +4716,46 @@ mod region_watch_tests {
         h.task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn pump_fail_stops_on_watched_superblock_read_error() {
+        let content = region(0x5a);
+        let mut h = spawn_pump_with_watch(RegionWatch::new(commitment_of_region(&content)));
+        h.watch.watch_read(9, 0);
+        h.inflight.lock().unwrap().insert(9, SB_REGION_LEN as u32);
+
+        // Malicious storage host injects EIO on the watched primary superblock
+        // read to coax btrfs into falling back to an unwatched backup copy.
+        h.host.write_all(&reply_header(5, 9)).await.unwrap();
+        h.host.flush().await.unwrap();
+
+        let err = timeout(Duration::from_secs(2), h.task)
+            .await
+            .expect("pump must terminate promptly")
+            .expect("task join")
+            .expect_err("watched superblock read error must fail-stop");
+        assert!(
+            err.to_string().contains("watched superblock read"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn region_watch_history_enforces_hard_cap_under_stalled_read() {
+        let w = RegionWatch::new(commitment_of_region(&region(0x01)));
+        // Stall one watched read forever.
+        w.watch_read(1, 0);
+        for seq in 0..(MAX_SB_HISTORY as u64 + 16) {
+            let handle = 100 + seq;
+            w.begin_pending(handle, [(seq & 0xff) as u8; 32]);
+            w.commit(handle);
+        }
+        let len = w.inner.lock().unwrap().history.len();
+        assert!(
+            len <= MAX_SB_HISTORY,
+            "history length {len} exceeded hard cap {MAX_SB_HISTORY}"
+        );
+    }
+
     // --- LUKS2 header parsing --------------------------------------------
 
     /// Build a minimal LUKS2 header: 4 KiB binary header + JSON metadata.
@@ -5170,6 +5290,44 @@ mod boot_conflict_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("registration raced"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boot_verify_retries_unavailable_get_and_register() {
+        let blank = vec![0u8; SB_REGION_LEN];
+        let mut oracle = ScriptedOracle::new(
+            vec![
+                Err(ClientError::Rpc(RpcError::Unavailable)),
+                Err(ClientError::Rpc(RpcError::Unavailable)),
+                not_found(),
+            ],
+            vec![
+                Err(ClientError::Rpc(RpcError::Unavailable)),
+                Ok(()),
+            ],
+            vec![],
+        );
+
+        let v = verify_or_register(&mut oracle, test_key(), ImageRole::Genesis, &blank, async { None })
+            .await
+            .expect("transient Unavailable during boot leader election must retry and succeed");
+        assert_eq!(v, Version(0));
+    }
+
+    #[tokio::test]
+    async fn disambiguate_conflict_rejects_matching_commitment_at_wrong_version() {
+        let commitment = [0x42; 32];
+        let mut oracle = ScriptedOracle::new(
+            vec![Ok((Commitment(commitment), Version(9)))],
+            vec![],
+            vec![],
+        );
+
+        let (kind, msg) = disambiguate_conflict(&mut oracle, test_key(), commitment, Version(5))
+            .await
+            .unwrap_err();
+        assert_eq!(kind, PinFailure::Fatal);
+        assert!(msg.contains("expected 5"), "{msg}");
     }
 }
 
