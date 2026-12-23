@@ -835,8 +835,9 @@ impl RegionWatch {
         }
     }
 
-    /// A read ended without verification (host error reply): drop the
-    /// watch entries so they cannot linger.
+    /// Drop watch entries for `handle`. Retained for unit tests; runtime
+    /// `gated_reply_proxy` now fail-stops on watched read errors instead.
+    #[cfg(test)]
     pub fn drop_read(&self, handle: u64) {
         let mut i = self.inner.lock().unwrap();
         i.reads.remove(&handle);
@@ -4715,6 +4716,46 @@ mod region_watch_tests {
         h.task.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn pump_fail_stops_on_watched_superblock_read_error() {
+        let content = region(0x5a);
+        let mut h = spawn_pump_with_watch(RegionWatch::new(commitment_of_region(&content)));
+        h.watch.watch_read(9, 0);
+        h.inflight.lock().unwrap().insert(9, SB_REGION_LEN as u32);
+
+        // Malicious storage host injects EIO on the watched primary superblock
+        // read to coax btrfs into falling back to an unwatched backup copy.
+        h.host.write_all(&reply_header(5, 9)).await.unwrap();
+        h.host.flush().await.unwrap();
+
+        let err = timeout(Duration::from_secs(2), h.task)
+            .await
+            .expect("pump must terminate promptly")
+            .expect("task join")
+            .expect_err("watched superblock read error must fail-stop");
+        assert!(
+            err.to_string().contains("watched superblock read"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn region_watch_history_enforces_hard_cap_under_stalled_read() {
+        let w = RegionWatch::new(commitment_of_region(&region(0x01)));
+        // Stall one watched read forever.
+        w.watch_read(1, 0);
+        for seq in 0..(MAX_SB_HISTORY as u64 + 16) {
+            let handle = 100 + seq;
+            w.begin_pending(handle, [(seq & 0xff) as u8; 32]);
+            w.commit(handle);
+        }
+        let len = w.inner.lock().unwrap().history.len();
+        assert!(
+            len <= MAX_SB_HISTORY,
+            "history length {len} exceeded hard cap {MAX_SB_HISTORY}"
+        );
+    }
+
     // --- LUKS2 header parsing --------------------------------------------
 
     /// Build a minimal LUKS2 header: 4 KiB binary header + JSON metadata.
@@ -5287,46 +5328,6 @@ mod boot_conflict_tests {
             .unwrap_err();
         assert_eq!(kind, PinFailure::Fatal);
         assert!(msg.contains("expected 5"), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn pump_fail_stops_on_watched_superblock_read_error() {
-        let content = region(0x5a);
-        let mut h = spawn_pump_with_watch(RegionWatch::new(commitment_of_region(&content)));
-        h.watch.watch_read(9, 0);
-        h.inflight.lock().unwrap().insert(9, SB_REGION_LEN as u32);
-
-        // Malicious storage host injects EIO on the watched primary superblock
-        // read to coax btrfs into falling back to an unwatched backup copy.
-        h.host.write_all(&reply_header(5, 9)).await.unwrap();
-        h.host.flush().await.unwrap();
-
-        let err = timeout(Duration::from_secs(2), h.pump)
-            .await
-            .expect("pump must terminate promptly")
-            .expect("task join")
-            .expect_err("watched superblock read error must fail-stop");
-        assert!(
-            err.to_string().contains("watched superblock read"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn region_watch_history_enforces_hard_cap_under_stalled_read() {
-        let w = RegionWatch::new(commitment_of_region(&region(0x01)));
-        // Stall one watched read forever.
-        w.watch_read(1, 0);
-        for seq in 0..(MAX_SB_HISTORY as u64 + 16) {
-            let handle = 100 + seq;
-            w.begin_pending(handle, [(seq & 0xff) as u8; 32]);
-            w.commit(handle);
-        }
-        let len = w.inner.lock().unwrap().history.len();
-        assert!(
-            len <= MAX_SB_HISTORY,
-            "history length {len} exceeded hard cap {MAX_SB_HISTORY}"
-        );
     }
 }
 
